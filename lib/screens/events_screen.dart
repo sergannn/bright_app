@@ -2,7 +2,10 @@ import 'package:flutter/material.dart';
 
 import '../api/brightdata_api.dart';
 import '../models/event_models.dart';
+import '../services/venue_prefs.dart';
 import 'event_detail_screen.dart';
+import 'search_sheet.dart';
+import 'venues_settings_screen.dart';
 
 class EventsScreen extends StatefulWidget {
   const EventsScreen({super.key});
@@ -18,10 +21,19 @@ class _EventsScreenState extends State<EventsScreen> {
   String? _error;
   String _selectedVenueId = 'all';
 
+  List<String> _extraVenueIds = [];
+  SearchFilters _searchFilters = const SearchFilters();
+
   @override
   void initState() {
     super.initState();
+    _loadExtraVenues();
     _load();
+  }
+
+  Future<void> _loadExtraVenues() async {
+    final ids = await getExtraVenueIds();
+    if (mounted) setState(() => _extraVenueIds = ids);
   }
 
   Future<void> _load() async {
@@ -44,13 +56,41 @@ class _EventsScreenState extends State<EventsScreen> {
     super.dispose();
   }
 
+  static String _todayIso() {
+    final t = DateTime.now();
+    return '${t.year}-${t.month.toString().padLeft(2, '0')}-${t.day.toString().padLeft(2, '0')}';
+  }
+
+  List<String> get _datesFromToday {
+    if (_data == null) return [];
+    final today = _todayIso();
+    return _data!.sortedDates.where((d) => d.compareTo(today) >= 0).toList();
+  }
+
+  List<VenueRef> get _chipVenues {
+    if (_data == null) return [];
+    final catalog = _data!.searchCatalog.venues;
+    final byId = {for (final v in catalog) v.id: v};
+    final result = <VenueRef>[];
+    for (final id in kMainVenueIds) {
+      final v = byId[id];
+      if (v != null) result.add(v);
+    }
+    for (final id in _extraVenueIds) {
+      if (kMainVenueIds.contains(id)) continue;
+      final v = byId[id];
+      if (v != null) result.add(v);
+    }
+    return result;
+  }
+
   String _formatDateHeader(String dateStr) {
     if (dateStr.length < 10) return dateStr;
     final parts = dateStr.split('-');
     if (parts.length < 3) return dateStr;
     final d = parts[2];
     final m = parts[1];
-    final weekdays = ['Вс', 'Пн', 'Вт', 'Ср', 'Чт', 'Пт', 'Сб'];
+    const weekdays = ['Вс', 'Пн', 'Вт', 'Ср', 'Чт', 'Пт', 'Сб'];
     try {
       final dt = DateTime.parse(dateStr);
       final w = weekdays[dt.weekday % 7];
@@ -61,14 +101,69 @@ class _EventsScreenState extends State<EventsScreen> {
   }
 
   int _countTotalEvents(CalendarData data, [String? venueId]) {
+    final allowedKeys = _allowedEventKeys(data);
     int n = 0;
-    for (final groups in data.eventsData.values) {
+    final dates = data.sortedDates.where((d) => d.compareTo(_todayIso()) >= 0);
+    for (final dateStr in dates) {
+      final groups = data.eventsData[dateStr] ?? [];
       for (final g in groups) {
         if (venueId != null && venueId != 'all' && g.venueId != venueId) continue;
-        n += g.events.length;
+        for (final e in g.events) {
+          if (allowedKeys != null && !allowedKeys.contains(_eventKey(g.venueConfig, e.url))) continue;
+          n++;
+        }
       }
     }
     return n;
+  }
+
+  static String _eventKey(String venueConfig, String? url) {
+    final u = (url ?? '').trim().replaceAll(RegExp(r'/+$'), '');
+    return '$venueConfig|$u';
+  }
+
+  Set<String>? _allowedEventKeys(CalendarData data) {
+    if (_searchFilters.isEmpty) return null;
+    final comp = _searchFilters.composers;
+    final works = _searchFilters.works;
+    final venues = _searchFilters.venueIds;
+    final noComp = comp.isEmpty;
+    final noWork = works.isEmpty;
+    final noVenue = venues.isEmpty;
+
+    final keys = <String>{};
+    for (final groups in data.eventsData.values) {
+      for (final g in groups) {
+        final venueOk = noVenue || venues.contains(g.venueId);
+        if (!venueOk) continue;
+        for (final e in g.events) {
+          final workList = e.works;
+          bool hasComposer = noComp;
+          if (!noComp) {
+            for (final w in workList) {
+              final part = w.split('|').map((s) => s.trim()).firstOrNull ?? '';
+              if (part.isNotEmpty && comp.contains(part)) {
+                hasComposer = true;
+                break;
+              }
+            }
+          }
+          bool hasWork = noWork;
+          if (!noWork) {
+            hasWork = workList.any((w) => works.contains(w));
+          }
+          if (hasComposer && hasWork) {
+            keys.add(_eventKey(g.venueConfig, e.url));
+          }
+        }
+      }
+    }
+    return keys.isEmpty ? null : keys;
+  }
+
+  bool _eventMatchesSearch(CalendarData data, VenueGroup g, EventItem e, Set<String>? allowedKeys) {
+    if (allowedKeys == null) return true;
+    return allowedKeys.contains(_eventKey(g.venueConfig, e.url));
   }
 
   @override
@@ -87,39 +182,83 @@ class _EventsScreenState extends State<EventsScreen> {
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
               Padding(
-                padding: const EdgeInsets.fromLTRB(20, 16, 20, 8),
+                padding: const EdgeInsets.fromLTRB(20, 16, 12, 8),
                 child: Row(
-                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
                   children: [
-                    const Text(
-                      'Афиша концертов',
-                      style: TextStyle(
-                        color: Colors.white,
-                        fontSize: 22,
-                        fontWeight: FontWeight.bold,
-                      ),
-                    ),
-                    if (_data != null)
-                      Text(
-                        'Всего ${_countTotalEvents(_data!, _selectedVenueId == 'all' ? null : _selectedVenueId)}',
-                        style: const TextStyle(
-                          color: Colors.white70,
-                          fontSize: 14,
+                    const Expanded(
+                      child: Text(
+                        'Афиша концертов',
+                        style: TextStyle(
+                          color: Colors.white,
+                          fontSize: 22,
+                          fontWeight: FontWeight.bold,
                         ),
                       ),
+                    ),
+                    IconButton(
+                      icon: const Icon(Icons.search, color: Colors.white),
+                      onPressed: _data == null
+                          ? null
+                          : () async {
+                              final result = await showModalBottomSheet<SearchFilters>(
+                                context: context,
+                                isScrollControlled: true,
+                                backgroundColor: Colors.transparent,
+                                builder: (ctx) => SearchSheet(
+                                  catalog: _data!.searchCatalog,
+                                  initialFilters: _searchFilters,
+                                ),
+                              );
+                              if (result != null && mounted) setState(() => _searchFilters = result);
+                            },
+                    ),
+                    IconButton(
+                      icon: const Icon(Icons.settings, color: Colors.white),
+                      onPressed: _data == null
+                          ? null
+                          : () async {
+                              final result = await Navigator.of(context).push<List<String>>(
+                                MaterialPageRoute(
+                                  builder: (ctx) => VenuesSettingsScreen(
+                                    allVenues: _data!.searchCatalog.venues,
+                                    currentExtraIds: _extraVenueIds,
+                                  ),
+                                ),
+                              );
+                              if (result != null && mounted) {
+                                setState(() => _extraVenueIds = result);
+                              }
+                            },
+                    ),
                   ],
                 ),
               ),
-              if (_data != null && _data!.searchCatalog.venues.isNotEmpty) ...[
+              if (_data != null) ...[
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(20, 0, 20, 4),
+                  child: Row(
+                    children: [
+                      Text(
+                        'Всего ${_countTotalEvents(_data!, _selectedVenueId == 'all' ? null : _selectedVenueId)}',
+                        style: const TextStyle(color: Colors.white70, fontSize: 14),
+                      ),
+                      if (!_searchFilters.isEmpty) ...[
+                        const SizedBox(width: 8),
+                        Text(
+                          'поиск активен',
+                          style: TextStyle(color: Colors.white.withValues(alpha: 0.6), fontSize: 12),
+                        ),
+                      ],
+                    ],
+                  ),
+                ),
                 SingleChildScrollView(
                   scrollDirection: Axis.horizontal,
                   padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
                   child: Row(
                     children: [
                       _venueChip('Все', 'all'),
-                      ..._data!.searchCatalog.venues.map(
-                        (v) => _venueChip(v.name, v.id),
-                      ),
+                      ..._chipVenues.map((v) => _venueChip(v.name, v.id)),
                     ],
                   ),
                 ),
@@ -178,7 +317,8 @@ class _EventsScreenState extends State<EventsScreen> {
         ),
       );
     }
-    if (_data == null || _data!.sortedDates.isEmpty) {
+    final dates = _datesFromToday;
+    if (_data == null || dates.isEmpty) {
       return const Center(
         child: Text(
           'Нет событий',
@@ -187,18 +327,32 @@ class _EventsScreenState extends State<EventsScreen> {
       );
     }
 
+    final allowedKeys = _data != null ? _allowedEventKeys(_data!) : null;
+
     return RefreshIndicator(
       onRefresh: _load,
       color: const Color(0xFF6366f1),
       child: ListView.builder(
         padding: const EdgeInsets.fromLTRB(16, 8, 16, 24),
-        itemCount: _data!.sortedDates.length,
+        itemCount: dates.length,
         itemBuilder: (context, index) {
-          final dateStr = _data!.sortedDates[index];
+          final dateStr = dates[index];
           final groups = _data!.eventsData[dateStr] ?? [];
-          final filtered = _selectedVenueId == 'all'
+          var filtered = _selectedVenueId == 'all'
               ? groups
               : groups.where((g) => g.venueId == _selectedVenueId).toList();
+          if (allowedKeys != null) {
+            filtered = filtered.map((g) {
+              final events = g.events.where((e) => _eventMatchesSearch(_data!, g, e, allowedKeys)).toList();
+              if (events.isEmpty) return null;
+              return VenueGroup(
+                venueId: g.venueId,
+                venueName: g.venueName,
+                venueConfig: g.venueConfig,
+                events: events,
+              );
+            }).whereType<VenueGroup>().toList();
+          }
           if (filtered.isEmpty) return const SizedBox.shrink();
           return _DateSection(
             dateHeader: _formatDateHeader(dateStr),
